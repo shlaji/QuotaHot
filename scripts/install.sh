@@ -35,6 +35,60 @@ systemd_exec_escape() {
   printf '%s' "$value"
 }
 
+# 解析出持久化的 node 可执行文件路径：先解开目录软链（如 fnm_multishells 临时会话目录），
+# 若最终文件本身仍是同名软链（排除 volta-shim 这类依赖 argv[0] 的多调用 shim）再继续解引用。
+resolve_node_bin() {
+  local bin=$1
+  local dir base resolved_dir resolved_bin target
+  dir=$(dirname -- "$bin")
+  base=$(basename -- "$bin")
+  if resolved_dir=$(CDPATH= cd -P -- "$dir" 2>/dev/null && pwd); then
+    resolved_bin=${resolved_dir%/}/$base
+  else
+    resolved_bin=$bin
+  fi
+  if [[ -L $resolved_bin ]]; then
+    target=$(readlink -f -- "$resolved_bin" 2>/dev/null || true)
+    if [[ -n $target && $(basename -- "$target") == "$base" ]]; then
+      resolved_bin=$target
+    fi
+  fi
+  printf '%s' "$resolved_bin"
+}
+
+resolve_service_path() {
+  local raw_path=$1
+  local replace_from=$2
+  local replace_to=$3
+  local result=()
+  local entry resolved
+  local rest=$raw_path
+  local has_more=1
+  [[ -n $raw_path ]] || return 0
+  while ((has_more)); do
+    if [[ $rest == *:* ]]; then
+      entry=${rest%%:*}
+      rest=${rest#*:}
+    else
+      entry=$rest
+      has_more=0
+    fi
+    if [[ -n $replace_from && $replace_from != "$replace_to" && $entry == "$replace_from" ]]; then
+      result+=("$replace_to")
+    elif [[ $entry == */fnm_multishells/* ]]; then
+      if resolved=$(CDPATH= cd -P -- "$entry" 2>/dev/null && pwd); then
+        result+=("$resolved")
+      fi
+    else
+      result+=("$entry")
+    fi
+  done
+  if ((${#result[@]} > 0)); then
+    local IFS=':'
+    printf '%s' "${result[*]}"
+  fi
+}
+
 port=8686
 while (($# > 0)); do
   case "$1" in
@@ -71,8 +125,11 @@ fi
 [[ -f $source_binary ]] || die "找不到 quotahot 构建产物：$source_binary"
 printf '构建产物目录：%s\n' "$(dirname -- "$source_binary")"
 
-node_bin=$(command -v node 2>/dev/null || true)
-[[ -n $node_bin ]] || die '目标机需要 Node.js 24 或更高版本'
+raw_node_bin=$(command -v node 2>/dev/null || true)
+[[ -n $raw_node_bin ]] || die '目标机需要 Node.js 24 或更高版本'
+raw_node_dir=$(dirname -- "$raw_node_bin")
+node_bin=$(resolve_node_bin "$raw_node_bin")
+node_dir=$(dirname -- "$node_bin")
 node_version=$("$node_bin" --version 2>/dev/null || true)
 node_major=${node_version#v}
 node_major=${node_major%%.*}
@@ -85,7 +142,8 @@ data_dir=${QUOTAHOT_DATA_DIR:-$HOME/.quotahot}
 target_binary=$bin_dir/quotahot
 unit_path=$unit_dir/quotahot.service
 systemctl_command=${QUOTAHOT_SYSTEMCTL:-systemctl}
-service_path=$bin_dir${PATH:+:$PATH}
+resolved_path=$(resolve_service_path "${PATH:-}" "$raw_node_dir" "$node_dir")
+service_path=$bin_dir${resolved_path:+:$resolved_path}
 for path in "$node_bin" "$target_binary" "$data_dir" "$service_path"; do
   [[ $path != *$'\n'* && $path != *$'\r'* ]] || die '路径不能包含换行'
 done

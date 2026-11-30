@@ -1,7 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { access, chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { access, chmod, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -40,6 +40,11 @@ async function fixture(): Promise<Fixture> {
     { mode: 0o755 },
   );
 
+  const basePath = (process.env.PATH ?? '')
+    .split(':')
+    .filter((entry) => !entry.includes('/fnm_multishells/'))
+    .join(':');
+
   return {
     home,
     source,
@@ -48,7 +53,7 @@ async function fixture(): Promise<Fixture> {
       ...process.env,
       HOME: home,
       XDG_CONFIG_HOME: join(home, '.config'),
-      PATH: `${tools}:${process.env.PATH ?? ''}`,
+      PATH: basePath ? `${tools}:${basePath}` : tools,
       QUOTAHOT_INSTALL_SOURCE: source,
       QUOTAHOT_SYSTEMCTL: systemctl,
     },
@@ -221,4 +226,51 @@ test('统一构建会在发布压缩包中携带安装脚本', async () => {
   const builder = await readFile(new URL('../scripts/build.mjs', import.meta.url), 'utf8');
   assert.match(builder, /copyFileSync\('scripts\/install\.sh', join\(stage, 'install\.sh'\)\)/);
   assert.match(builder, /chmodSync\(join\(stage, 'install\.sh'\), 0o755\)/);
+});
+
+test('解析 fnm_multishells 临时软链目录中的 node 并净化 PATH', async () => {
+  const f = await fixture();
+  const realInstall = join(f.home, '.local', 'share', 'fnm', 'node-versions', 'v24.22.3', 'installation');
+  const realBin = join(realInstall, 'bin');
+  const aliasDir = join(f.home, '.local', 'share', 'fnm', 'aliases');
+  const multishells = join(f.home, 'runtime', 'fnm_multishells');
+  const activeShell = join(multishells, '12345_1796005939126');
+  const staleShellBin = join(multishells, '99999_1700000000000', 'bin');
+
+  await mkdir(realBin, { recursive: true });
+  await mkdir(aliasDir, { recursive: true });
+  await mkdir(multishells, { recursive: true });
+  await writeFile(join(realBin, 'node'), '#!/bin/sh\nprintf "v24.22.3\\n"\n', { mode: 0o755 });
+  await symlink(realInstall, join(aliasDir, 'default'));
+  await symlink(join(aliasDir, 'default'), activeShell);
+
+  const customPath = `${join(activeShell, 'bin')}:${staleShellBin}:${f.env.PATH}`;
+  await install([], { ...f.env, PATH: customPath });
+  // 模拟原交互式 shell 退出，fnm 临时会话软链被清理
+  await rm(activeShell);
+
+  const binary = join(f.home, '.quotahot', 'bin', 'quotahot');
+  const unit = join(f.home, '.config', 'systemd', 'user', 'quotahot.service');
+  const service = await readFile(unit, 'utf8');
+
+  assert.match(service, new RegExp(`ExecStart="${join(realBin, 'node').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" "${binary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
+  assert.doesNotMatch(service, /fnm_multishells/);
+  const expectedPath = `${dirname(binary)}:${realBin}:${f.env.PATH}`;
+  assert.match(service, new RegExp(`Environment="PATH=${expectedPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
+  await access(join(realBin, 'node'));
+});
+
+test('保留指向不同名称多调用 shim（如 volta-shim）的 node 路径', async () => {
+  const f = await fixture();
+  const voltaBin = join(f.home, '.volta', 'bin');
+  await mkdir(voltaBin, { recursive: true });
+  await writeFile(join(voltaBin, 'volta-shim'), '#!/bin/sh\nprintf "v24.1.0\\n"\n', { mode: 0o755 });
+  await symlink(join(voltaBin, 'volta-shim'), join(voltaBin, 'node'));
+
+  await install([], { ...f.env, PATH: `${voltaBin}:${f.env.PATH}` });
+
+  const binary = join(f.home, '.quotahot', 'bin', 'quotahot');
+  const unit = join(f.home, '.config', 'systemd', 'user', 'quotahot.service');
+  const service = await readFile(unit, 'utf8');
+  assert.match(service, new RegExp(`ExecStart="${join(voltaBin, 'node').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}" "${binary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
 });
