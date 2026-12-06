@@ -15,6 +15,7 @@ type Reply = {
 };
 type Handler = (event: Record<string, unknown>, ctx?: Record<string, unknown>) => unknown;
 type Timer = { unref(): void };
+type Settlement = 'agent_before_settle' | 'agent_settled';
 
 export function omoRecoveryFixture(t: TestContext) {
   let wallClock = 100;
@@ -116,9 +117,10 @@ export function omoRecoveryFixture(t: TestContext) {
     const controller = new AbortController();
     let idle = true;
     let reloads = 0;
+    let modelResets = 0;
     install({
       on: (name: string, handler: Handler) => { handlers.set(name, handler); },
-      setSessionModel: async () => true,
+      setSessionModel: async () => { modelResets += 1; return true; },
       sendUserMessage: async () => { messages.push(id); },
     });
     const ctx = {
@@ -132,17 +134,23 @@ export function omoRecoveryFixture(t: TestContext) {
       } },
     };
     sessions.push({ handlers, ctx });
-    const begin = async () => {
-      await handlers.get('before_provider_request')?.({}, ctx);
-      await handlers.get('turn_end')?.({ message: {
-        role: 'assistant', provider: 'chatgpt-subscription', stopReason: 'error', errorMessage: 'quota exhausted',
-      } }, ctx);
-      const pending = Promise.resolve(handlers.get('agent_before_settle')?.({ outcome: 'error', entries: [] }, ctx));
+    const settle = async (boundary: Settlement) => {
+      const event = boundary === 'agent_before_settle' ? { outcome: 'error', entries: [] } : {};
+      const pending = Promise.resolve(handlers.get(boundary)?.(event, ctx));
       await flush();
       return { pending };
     };
+    const begin = async (boundary: Settlement = 'agent_before_settle') => {
+      await handlers.get('before_provider_request')?.({}, ctx);
+      await handlers.get('turn_end')?.({ message: {
+        role: 'assistant', provider: 'chatgpt-subscription', stopReason: 'error',
+        providerDiagnostic: { category: 'quota', code: 'usage_limit_reached' },
+      } }, ctx);
+      return settle(boundary);
+    };
     return {
-      begin, controller,
+      begin, settle, controller,
+      abort: async () => { await handlers.get('session_abort')?.({}, ctx); await flush(); },
       fail: async (reply: Reply) => {
         const { pending } = await begin();
         children.at(-1)?.finish(reply);
@@ -157,6 +165,7 @@ export function omoRecoveryFixture(t: TestContext) {
       shutdown: async () => { await handlers.get('session_shutdown')?.({}, ctx); await flush(); },
       setIdle: (value: boolean) => { idle = value; },
       reloads: () => reloads,
+      modelResets: () => modelResets,
     };
   };
   t.after(async () => {

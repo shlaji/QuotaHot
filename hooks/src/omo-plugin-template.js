@@ -12,7 +12,7 @@ const QUOTA_ERROR = /\brate[ _-]?limit(?:_exceeded| exceeded|ed)?\b|\busage[ _-]
 const recovery = createOmoRecovery();
 
 export default function (pi) {
-  let lastError = '';
+  let quotaFailure;
   let attempted = false;
   let quotaStatus = false;
   let revision = 0;
@@ -30,18 +30,19 @@ export default function (pi) {
   pi.on('input', (event) => {
     if (event.attribution !== 'user') return;
     attempted = false;
-    lastError = '';
+    quotaFailure = undefined;
     quotaStatus = false;
     requestIdentity = undefined;
     revision += 1;
     cancelRecovery();
   });
-  for (const name of ['session_shutdown', 'model_select']) {
+  for (const name of ['session_abort', 'session_shutdown', 'model_select']) {
     pi.on(name, () => {
       revision += 1;
       cancelRecovery();
-      lastError = '';
+      quotaFailure = undefined;
       requestIdentity = undefined;
+      quotaStatus = false;
     });
   }
 
@@ -70,7 +71,7 @@ export default function (pi) {
       revision += 1;
       cancelRecovery();
     }
-    lastError = message?.role === 'assistant' && message.stopReason === 'error'
+    quotaFailure = requestIdentity && message?.role === 'assistant' && message.stopReason === 'error'
       && message.provider === 'chatgpt-subscription' && message.failureSource !== 'local'
       && !message.content?.length
       && message.errorCause?.scope !== 'model'
@@ -79,7 +80,7 @@ export default function (pi) {
         || message.providerDiagnostic?.category === 'rate_limit'
         || typeof message.errorMessage === 'string' && QUOTA_ERROR.test(message.errorMessage)
         || quotaStatus)
-      ? quotaStatus ? '429' : 'quota exhausted' : '';
+      ? { identity: requestIdentity, error: quotaStatus ? '429' : 'quota exhausted' } : undefined;
   });
 
   function runCheck(ctx, entry, identity, error, recover, signal, quotaCheckAfter) {
@@ -121,19 +122,18 @@ export default function (pi) {
     });
   }
 
-  pi.on('agent_before_settle', async (event, ctx) => {
-    if (attempted || !lastError || event.outcome !== 'error'
-      || ctx.model?.provider !== 'chatgpt-subscription' || !requestIdentity || ctx.signal?.aborted) return;
+  async function recoverQuota(ctx, boundary) {
+    const signal = ctx.signal;
+    if (attempted || !quotaFailure || ctx.model?.provider !== 'chatgpt-subscription' || signal?.aborted) return;
     attempted = true;
     const started = revision;
-    const identity = requestIdentity;
-    const error = lastError;
-    lastError = '';
+    const { identity, error } = quotaFailure;
+    quotaFailure = undefined;
     const entry = {
       key: JSON.stringify([ctx.agentDir, identity]),
       identity,
       sessionID: ctx.sessionManager?.getSessionId?.() ?? randomUUID(),
-      active: () => revision === started && !ctx.signal?.aborted && ctx.model?.provider === 'chatgpt-subscription',
+      active: () => revision === started && !signal?.aborted && ctx.model?.provider === 'chatgpt-subscription',
       idle: () => ctx.isIdle(),
       run: (options, signal) => runCheck(ctx, entry, identity, error, options.recover, signal, options.quotaCheckAfter),
       notify: (message, kind) => { if (ctx.hasUI) ctx.ui.notify(message, kind); },
@@ -157,37 +157,40 @@ export default function (pi) {
     };
     recoveryEntry = entry;
     const abort = () => recovery.cancel(entry);
-    ctx.signal?.addEventListener('abort', abort, { once: true });
-    stopSignal = () => ctx.signal?.removeEventListener('abort', abort);
-    const result = await recovery.check(entry);
-    if (revision !== started || ctx.signal?.aborted || ctx.model?.provider !== 'chatgpt-subscription') return;
+    signal?.addEventListener('abort', abort, { once: true });
+    stopSignal = () => signal?.removeEventListener('abort', abort);
+    recovery.log('check_started', [entry], { trigger: boundary ? 'agent_before_settle' : 'agent_settled' });
+    const result = await recovery.check(entry, { inline: Boolean(boundary) });
+    if (!entry.active()) return;
     if (!result?.switched && !result?.resume) {
       if (ctx.hasUI) ctx.ui.notify('已启动后台额度恢复检查', 'info');
       return;
     }
+    if (!boundary) return;
     cancelRecovery();
-    if ((!result?.switched && !result?.resume) || revision !== started || ctx.signal?.aborted
-      || ctx.model?.provider !== 'chatgpt-subscription') return;
     if (ctx.modelRegistry.authStorage.reload() !== 'loaded') {
       recovery.log('resume_failed', [entry], { reason: 'auth_reload' });
       return;
     }
     // 同一模型的会话级重设会清除 OmO 为旧账户保留的 provider 额度冷却。
-    if (!await pi.setSessionModel(ctx.model) || revision !== started || ctx.signal?.aborted
-      || ctx.model?.provider !== 'chatgpt-subscription') {
+    if (!await pi.setSessionModel(ctx.model) || !entry.active()) {
       recovery.log('resume_failed', [entry], { reason: 'model_or_session_changed' });
       return;
     }
     recovery.log('resume_requested', [entry], { mode: 'inline' });
     if (ctx.hasUI) ctx.ui.notify('继续当前任务', 'info');
     return {
-      entries: [...event.entries, {
+      entries: [...boundary.entries, {
         type: 'custom_message', customType: 'quotahot-recovery', display: false,
-        content: result.switched
-          ? '继续当前任务'
-          : '继续当前任务',
+        content: '继续当前任务',
       }],
       continue: true,
     };
+  }
+
+  pi.on('agent_before_settle', (event, ctx) => {
+    if (event.outcome === 'error') return recoverQuota(ctx, event);
   });
+  // OmO skips the actionable boundary when quota holds block queued input.
+  pi.on('agent_settled', (_event, ctx) => recoverQuota(ctx));
 }

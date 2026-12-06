@@ -260,7 +260,7 @@ function createOmoRecovery() {
 
   return {
     log,
-    check(entry) {
+    check(entry, { inline }) {
       if (!entry.active()) return Promise.resolve(null);
       let group = groups.get(entry.key);
       if (!group) {
@@ -273,13 +273,13 @@ function createOmoRecovery() {
       }
       group.entries.add(entry);
       publishStatus();
-      group.initials.add(entry);
+      if (inline) group.initials.add(entry);
       if (!group.inFlight) group.inFlight = perform(group, false);
-      return group.inFlight.then((result) => {
+      return inline ? group.inFlight.then((result) => {
         group.initials.delete(entry);
         if (result?.switched || result?.resume || result?.outcome === 'available') cancel(entry);
         return result;
-      });
+      }) : group.inFlight;
     },
     cancel,
   };
